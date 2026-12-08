@@ -189,12 +189,11 @@ function getValidMergeCommitTitle(currentTitle, message) {
   return 'PR_TITLE';
 }
 
-/**
- * File-path config keys that should be resolved against base-path.
- * @type {string[]}
- */
+const ADDITIVE_FILE_PATH_CONFIG_KEYS = ['rulesets-file', 'actions-policies-file'];
+
+/** File-path config keys that should be resolved against base-path. */
 const FILE_PATH_CONFIG_KEYS = [
-  'rulesets-file',
+  ...ADDITIVE_FILE_PATH_CONFIG_KEYS,
   'dependabot-yml',
   'gitignore',
   'workflow-files',
@@ -253,7 +252,7 @@ export function applyBasePathToRepoConfig(repoConfig, basePath) {
     const value = resolved[key];
     if (typeof value === 'string') {
       // Multi-file settings support comma- or newline-separated paths
-      if (key === 'rulesets-file' || key === 'workflow-files') {
+      if (ADDITIVE_FILE_PATH_CONFIG_KEYS.includes(key) || key === 'workflow-files') {
         resolved[key] = parseMultiValueInput(value)
           .map(p => resolveFilePath(basePath, p))
           .join(',');
@@ -621,26 +620,29 @@ export async function filterRepositoriesByCustomProperty(octokit, owner, propert
 }
 
 /**
- * Merge and deduplicate ruleset file paths while preserving their configured order.
- * @param {string|string[]} existing - Existing ruleset file paths
- * @param {string|string[]} incoming - Ruleset file paths from the matching rule
+ * Merge and deduplicate config file paths while preserving their configured order.
+ * @param {string} key - File path setting
+ * @param {string|string[]} existing - Existing file paths
+ * @param {string|string[]} incoming - File paths from the matching rule
  * @param {string} repo - Repository name for validation error context
  * @param {string} [basePath] - Base directory for resolving equivalent file paths
- * @returns {string[]} Ruleset file paths in their first configured form
+ * @returns {string[]} File paths in their first configured form
  */
-function mergeRulesetsFiles(existing, incoming, repo, basePath = '') {
+function mergeConfigFilePaths(key, existing, incoming, repo, basePath = '') {
   if (basePath && typeof basePath !== 'string') {
     throw new Error(`'base-path' must be a string, got ${typeof basePath}`);
   }
 
   const directory = basePath ? basePath.trim() : '';
   const seen = new Set();
-  return [...parseRulesetsFileValue(existing, repo), ...parseRulesetsFileValue(incoming, repo)].filter(filePath => {
-    const resolvedPath = path.resolve(directory, filePath);
-    if (seen.has(resolvedPath)) return false;
-    seen.add(resolvedPath);
-    return true;
-  });
+  return [...parseConfigFilePaths(key, existing, repo), ...parseConfigFilePaths(key, incoming, repo)].filter(
+    filePath => {
+      const resolvedPath = path.resolve(directory, filePath);
+      if (seen.has(resolvedPath)) return false;
+      seen.add(resolvedPath);
+      return true;
+    }
+  );
 }
 
 /**
@@ -837,16 +839,17 @@ export async function parseConfigWithRules(config, octokit) {
       const { repo: _ignoredRepo, ...safeSettings } = rule.settings;
       const mergedSettings = { ...existingSettings, ...safeSettings };
 
-      // Rulesets are additive: a repository can match a broad baseline rule and
-      // a more-specific rule, each contributing its own ruleset files. Keep the
-      // configured order and avoid syncing the same file twice.
-      if (existingSettings['rulesets-file'] !== undefined && safeSettings['rulesets-file'] !== undefined) {
-        mergedSettings['rulesets-file'] = mergeRulesetsFiles(
-          existingSettings['rulesets-file'],
-          safeSettings['rulesets-file'],
-          matchedRepo.repo,
-          config['base-path']
-        );
+      // A baseline rule and a more-specific rule can each contribute files.
+      for (const key of ADDITIVE_FILE_PATH_CONFIG_KEYS) {
+        if (existingSettings[key] !== undefined && safeSettings[key] !== undefined) {
+          mergedSettings[key] = mergeConfigFilePaths(
+            key,
+            existingSettings[key],
+            safeSettings[key],
+            matchedRepo.repo,
+            config['base-path']
+          );
+        }
       }
 
       repoSettingsMap.set(matchedRepo.repo, mergedSettings);
@@ -3508,6 +3511,10 @@ export async function syncPackageJson(
  * @returns {string[]} Array of trimmed, non-empty file paths
  */
 export function parseRulesetsFileValue(value, context) {
+  return parseConfigFilePaths('rulesets-file', value, context);
+}
+
+function parseConfigFilePaths(key, value, context) {
   if (!value || (typeof value === 'string' && value.trim() === '') || (Array.isArray(value) && value.length === 0)) {
     return [];
   }
@@ -3517,7 +3524,7 @@ export function parseRulesetsFileValue(value, context) {
   if (Array.isArray(value)) {
     paths = value.map(v => {
       if (typeof v !== 'string' || v.trim() === '') {
-        throw new Error(`Invalid entry in "rulesets-file" array${label}: expected non-empty strings`);
+        throw new Error(`Invalid entry in "${key}" array${label}: expected non-empty strings`);
       }
       return v.trim();
     });
@@ -3525,12 +3532,12 @@ export function parseRulesetsFileValue(value, context) {
     paths = parseMultiValueInput(value);
   } else {
     throw new Error(
-      `Invalid "rulesets-file"${label}: expected a string, comma- or newline-separated string, or array of strings`
+      `Invalid "${key}"${label}: expected a string, comma- or newline-separated string, or array of strings`
     );
   }
 
   if (paths.length === 0) {
-    throw new Error(`Invalid "rulesets-file"${label}: no file paths provided`);
+    throw new Error(`Invalid "${key}"${label}: no file paths provided`);
   }
 
   return paths;
@@ -3567,28 +3574,157 @@ export function stripRulesetReadonlyFields(config) {
   return result;
 }
 
-/** Return whether ruleset configs match, allowing GitHub to materialize omitted empty arrays. */
-function rulesetConfigMatches(actual, expected) {
+/** Compare rule configs, allowing GitHub to materialize omitted empty arrays. */
+function rulesConfigMatches(actual, expected, unorderedArrays = false) {
   if (actual === expected) return true;
   if (actual === null || expected === null || typeof actual !== 'object' || typeof expected !== 'object') {
     return false;
   }
 
   if (Array.isArray(actual) || Array.isArray(expected)) {
-    return (
-      Array.isArray(actual) &&
-      Array.isArray(expected) &&
-      actual.length === expected.length &&
-      actual.every((value, index) => rulesetConfigMatches(value, expected[index]))
-    );
+    if (!Array.isArray(actual) || !Array.isArray(expected) || actual.length !== expected.length) return false;
+    if (!unorderedArrays) return actual.every((value, index) => rulesConfigMatches(value, expected[index]));
+    const unmatched = [...expected];
+    return actual.every(value => {
+      const index = unmatched.findIndex(candidate => rulesConfigMatches(value, candidate, true));
+      if (index === -1) return false;
+      unmatched.splice(index, 1);
+      return true;
+    });
   }
 
   for (const key of Object.keys(actual)) {
     if (!Object.hasOwn(expected, key) && (!Array.isArray(actual[key]) || actual[key].length !== 0)) return false;
   }
   return Object.keys(expected).every(
-    key => Object.hasOwn(actual, key) && rulesetConfigMatches(actual[key], expected[key])
+    key => Object.hasOwn(actual, key) && rulesConfigMatches(actual[key], expected[key], unorderedArrays)
   );
+}
+
+function readActionsPolicyFile(filePath) {
+  const { name, enforcement, conditions, rules } = JSON.parse(fs.readFileSync(filePath, 'utf8')) ?? {};
+  if (typeof name !== 'string' || name.trim() === '') {
+    throw new Error('Expected a non-empty policy name');
+  }
+  if (!['active', 'disabled', 'evaluate'].includes(enforcement)) {
+    throw new Error('Policy enforcement must be "active", "disabled", or "evaluate"');
+  }
+  if (rules !== undefined && !Array.isArray(rules)) {
+    throw new Error('Policy rules must be an array');
+  }
+  if (
+    conditions !== undefined &&
+    (!conditions ||
+      typeof conditions !== 'object' ||
+      Array.isArray(conditions) ||
+      Object.keys(conditions).some(key => key !== 'workflow_path'))
+  ) {
+    throw new Error('Repository policy conditions may only contain "workflow_path"');
+  }
+
+  let workflowPath;
+  if (conditions?.workflow_path !== undefined) {
+    const { include, exclude } = conditions.workflow_path ?? {};
+    const isPatternList = list => Array.isArray(list) && list.every(p => typeof p === 'string' && p.trim() !== '');
+    if (
+      !isPatternList(include) ||
+      !isPatternList(exclude) ||
+      include.length + exclude.length === 0 ||
+      (include.includes('~ALL') && include.length !== 1) ||
+      exclude.includes('~ALL')
+    ) {
+      throw new Error('Invalid "workflow_path": provide include and exclude arrays with at least one valid pattern');
+    }
+    workflowPath = { include, exclude };
+  }
+
+  return {
+    name,
+    enforcement,
+    ...(workflowPath && { conditions: { workflow_path: workflowPath } }),
+    ...(rules !== undefined && { rules })
+  };
+}
+
+/**
+ * Create or update only the named repository Actions policies from JSON files.
+ * @param {Octokit} octokit - Octokit instance
+ * @param {string} repository - Repository in "owner/repo" format
+ * @param {string[]} filePaths - Paths to local policy JSON files
+ * @param {boolean} dryRun - Preview changes without writing
+ * @returns {Promise<Object[]>} Reportable sync sub-results
+ */
+async function syncRepositoryActionsPolicies(octokit, repository, filePaths, dryRun) {
+  const [owner, repo] = repository.split('/');
+  const warn = message => {
+    core.warning(`  ⚠️  ${message}`);
+    return createSubResult('actions-policy-sync', SubResultStatus.WARNING, message);
+  };
+
+  const configs = new Map();
+  for (const filePath of filePaths) {
+    try {
+      const config = readActionsPolicyFile(filePath);
+      if (configs.has(config.name)) throw new Error(`Duplicate Actions policy name "${config.name}"`);
+      configs.set(config.name, config);
+    } catch (error) {
+      return [warn(`Invalid Actions policy file "${filePath}": ${error.message}`)];
+    }
+  }
+
+  const route = '/repos/{owner}/{repo}/actions/policies';
+  let policies;
+  try {
+    policies = await octokit.paginate(`GET ${route}`, { owner, repo, has_parents: false, per_page: 100 });
+  } catch (error) {
+    const hint = error.status === 404 ? ' (endpoint unavailable or inaccessible)' : '';
+    return [warn(`Could not list Actions policies for ${repository}${hint}: ${error.message}`)];
+  }
+
+  const subResults = [];
+  for (const config of configs.values()) {
+    try {
+      const matches = policies.filter(policy => policy.source_type === 'Repository' && policy.name === config.name);
+      if (matches.length > 1) throw new Error('More than one repository policy has this name');
+
+      let method = 'POST';
+      let endpoint = route;
+      const params = { owner, repo, ...config };
+      if (matches.length === 1) {
+        const policyId = matches[0].id;
+        if (!Number.isSafeInteger(policyId) || policyId <= 0) throw new Error('Invalid repository policy ID');
+
+        endpoint = `${route}/{policy_id}`;
+        params.policy_id = policyId;
+        method = 'PUT';
+        const { data: current } = await octokit.request(`GET ${endpoint}`, { owner, repo, policy_id: policyId });
+        if (current.source_type !== 'Repository' || current.id !== policyId || current.name !== config.name) {
+          throw new Error('Policy is no longer the matching repository policy');
+        }
+
+        // Omitting workflow_path on update preserves the current targeting.
+        if (
+          current.enforcement === config.enforcement &&
+          (!config.conditions ||
+            rulesConfigMatches(current.conditions?.workflow_path, config.conditions.workflow_path, true)) &&
+          (config.rules === undefined || rulesConfigMatches(current.rules ?? [], config.rules, true))
+        ) {
+          core.info(`  Actions policy "${config.name}" is already up to date`);
+          continue;
+        }
+      }
+
+      if (!dryRun) await octokit.request(`${method} ${endpoint}`, params);
+      const operation = method === 'POST' ? (dryRun ? 'Would create' : 'Created') : dryRun ? 'Would update' : 'Updated';
+      const message = `${operation} Actions policy "${config.name}"`;
+      core.info(`  ${message}`);
+      subResults.push(createSubResult('actions-policy-sync', SubResultStatus.CHANGED, message));
+    } catch (error) {
+      subResults.push(warn(`Could not sync Actions policy "${config.name}" for ${repository}: ${error.message}`));
+    }
+  }
+
+  return subResults;
 }
 
 /**
@@ -3726,7 +3862,7 @@ export async function syncRepositoryRulesets(octokit, repo, rulesetFilePaths, de
 
       const existingConfig = stripRulesetReadonlyFields(fullRuleset);
       const normalizedSourceConfig = stripRulesetReadonlyFields(rulesetConfig);
-      const configsMatch = rulesetConfigMatches(existingConfig, normalizedSourceConfig);
+      const configsMatch = rulesConfigMatches(existingConfig, normalizedSourceConfig);
 
       if (configsMatch) {
         core.info(`  📋 Ruleset "${rulesetName}" is already up to date`);
@@ -5580,10 +5716,11 @@ export async function run() {
     const gitignore = core.getInput('gitignore');
     const gitignorePrTitle = core.getInput('gitignore-pr-title') || 'chore: update .gitignore';
 
-    // Get rulesets settings
+    // Get ruleset and Actions policy settings
     const rulesetsFileInput = core.getInput('rulesets-file');
     const rulesetsFiles = rulesetsFileInput ? parseRulesetsFileValue(rulesetsFileInput) : [];
     const deleteUnmanagedRulesets = getBooleanInput('delete-unmanaged-rulesets');
+    const actionsPoliciesFiles = parseConfigFilePaths('actions-policies-file', core.getInput('actions-policies-file'));
 
     // Get pull request template settings
     const pullRequestTemplate = core.getInput('pull-request-template');
@@ -5671,6 +5808,7 @@ export async function run() {
       dependabotYml ||
       gitignore ||
       rulesetsFiles.length > 0 ||
+      actionsPoliciesFiles.length > 0 ||
       pullRequestTemplate ||
       (workflowFiles && workflowFiles.length > 0) ||
       globalFileSync.length > 0 ||
@@ -5686,7 +5824,7 @@ export async function run() {
       (packageJsonFile && (syncScripts || syncEngines));
     if (!hasSettings) {
       throw new Error(
-        'At least one repository setting must be specified (or code-scanning must be true, or immutable-releases must be specified, or security settings must be specified, or topics must be provided, or labels or labels-file must be specified, or dependabot-yml must be specified, or gitignore must be specified, or rulesets-file must be specified, or pull-request-template must be specified, or workflow-files must be specified, or file-sync-source with file-sync-target must be specified, or autolinks-file must be specified, or environments must be specified, or copilot-instructions-md must be specified, or codeowners must be specified, or package-json-file with package-json-sync-scripts or package-json-sync-engines must be specified)'
+        'At least one repository setting must be specified (or code-scanning must be true, or immutable-releases must be specified, or security settings must be specified, or topics must be provided, or labels or labels-file must be specified, or dependabot-yml must be specified, or gitignore must be specified, or rulesets-file must be specified, or actions-policies-file must be specified, or pull-request-template must be specified, or workflow-files must be specified, or file-sync-source with file-sync-target must be specified, or autolinks-file must be specified, or environments must be specified, or copilot-instructions-md must be specified, or codeowners must be specified, or package-json-file with package-json-sync-scripts or package-json-sync-engines must be specified)'
       );
     }
 
@@ -5736,6 +5874,9 @@ export async function run() {
     }
     if (rulesetsFiles.length > 0) {
       core.info(`Repository rulesets will be synced from: ${rulesetsFiles.join(', ')}`);
+    }
+    if (actionsPoliciesFiles.length > 0) {
+      core.info(`Repository Actions policies will be synced from: ${actionsPoliciesFiles.join(', ')}`);
     }
     if (pullRequestTemplate) {
       core.info(`Pull request template will be synced from: ${pullRequestTemplate}`);
@@ -5928,6 +6069,10 @@ export async function run() {
         repo,
         deleteUnmanagedRulesets
       );
+      const repoActionsPoliciesFiles =
+        repoConfig['actions-policies-file'] === undefined
+          ? actionsPoliciesFiles
+          : parseConfigFilePaths('actions-policies-file', repoConfig['actions-policies-file'], repo);
 
       // Handle repo-specific pull-request-template
       const repoPullRequestTemplate =
@@ -6240,6 +6385,13 @@ export async function run() {
             createSubResult('ruleset-sync', SubResultStatus.WARNING, 'Ruleset sync produced a warning')
           );
         }
+      }
+
+      if (repoActionsPoliciesFiles.length > 0) {
+        core.info('  Checking repository Actions policies...');
+        result.subResults.push(
+          ...(await syncRepositoryActionsPolicies(octokit, repo, repoActionsPoliciesFiles, dryRun))
+        );
       }
 
       // Sync pull request template if specified

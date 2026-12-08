@@ -183,6 +183,8 @@ inputs:
     description: 'Rulesets file'
   delete-unmanaged-rulesets:
     description: 'Delete unmanaged rulesets'
+  actions-policies-file:
+    description: 'Actions policy files'
   pull-request-template:
     description: 'Pull request template'
   pull-request-template-pr-title:
@@ -280,6 +282,7 @@ const mockActionYmlParsed = {
     'gitignore-pr-title': { description: 'Gitignore PR title' },
     'rulesets-file': { description: 'Rulesets file' },
     'delete-unmanaged-rulesets': { description: 'Delete unmanaged rulesets' },
+    'actions-policies-file': { description: 'Actions policy files' },
     'pull-request-template': { description: 'Pull request template' },
     'pull-request-template-pr-title': { description: 'Pull request template PR title' },
     'workflow-files': { description: 'Workflow files' },
@@ -493,6 +496,190 @@ describe('Bulk GitHub Repository Settings Action', () => {
         'dry-run': ''
       };
       return inputs[name] || '';
+    });
+  });
+
+  describe('repository Actions policy sync', () => {
+    const route = '/repos/{owner}/{repo}/actions/policies';
+    const policyRoute = `${route}/{policy_id}`;
+    const target = { owner: 'owner', repo: 'repo1' };
+    const policy = {
+      name: 'PR metadata events',
+      enforcement: 'active',
+      conditions: { workflow_path: { include: ['.github/workflows/pr-metadata.yml'], exclude: [] } },
+      rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['pull_request_target', 'push'] } }]
+    };
+    const existing = { ...policy, id: 17, source_type: 'Repository' };
+    const otherPolicy = { name: 'CI lockfile', enforcement: 'active', rules: [{ type: 'require_lockfile' }] };
+
+    beforeEach(() => {
+      mockCore.getInput.mockImplementation(name => {
+        const inputs = {
+          'github-token': 'test-token',
+          repositories: 'owner/repo1',
+          'actions-policies-file': 'policy.json'
+        };
+        return inputs[name] || '';
+      });
+      setMockFileContent(
+        JSON.stringify({ ...policy, id: 99, target: 'actions', source: 'another/repo' }),
+        'policy.json'
+      );
+      mockOctokit.paginate.mockReset().mockResolvedValue([]);
+      mockOctokit.request.mockReset().mockResolvedValue({});
+    });
+
+    test('creates policies across repositories without writing to inherited or unmanaged policies', async () => {
+      mockCore.getInput.mockImplementation(name => {
+        const inputs = {
+          'github-token': 'test-token',
+          repositories: 'owner/repo1,owner/repo2',
+          'actions-policies-file': 'policy.json'
+        };
+        return inputs[name] || '';
+      });
+      mockOctokit.paginate.mockResolvedValue([
+        { id: 23, name: policy.name, source_type: 'Organization' },
+        { id: 42, name: 'Unmanaged', source_type: 'Repository' }
+      ]);
+
+      await run();
+
+      expect(mockOctokit.paginate).toHaveBeenCalledWith(`GET ${route}`, {
+        ...target,
+        has_parents: false,
+        per_page: 100
+      });
+      expect(mockOctokit.request.mock.calls).toEqual([
+        [`POST ${route}`, { ...target, ...policy }],
+        [`POST ${route}`, { ...target, repo: 'repo2', ...policy }]
+      ]);
+      expect(mockCore.setOutput).toHaveBeenCalledWith('changed-repositories', '2');
+    });
+
+    test('updates a changed repository policy and skips a subsequent sync when only event order differs', async () => {
+      mockOctokit.paginate.mockResolvedValue([existing]);
+      mockOctokit.request
+        .mockResolvedValueOnce({
+          data: {
+            ...existing,
+            rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['push'] } }]
+          }
+        })
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({
+          data: {
+            ...existing,
+            rules: [{ type: 'restrict_action_events', parameters: { allowed_events: ['push', 'pull_request_target'] } }]
+          }
+        });
+
+      await run();
+      expect(mockOctokit.request).toHaveBeenCalledWith(`PUT ${policyRoute}`, { ...target, policy_id: 17, ...policy });
+      expect(mockCore.setOutput).toHaveBeenCalledWith('changed-repositories', '1');
+
+      mockOctokit.request.mockClear();
+      mockCore.setOutput.mockClear();
+      await run();
+      expect(mockOctokit.request.mock.calls).toEqual([[`GET ${policyRoute}`, { ...target, policy_id: 17 }]]);
+      expect(mockCore.setOutput).toHaveBeenCalledWith('changed-repositories', '0');
+    });
+
+    test('preserves existing workflow targeting when it is omitted from a policy update', async () => {
+      setMockFileContent(JSON.stringify({ name: policy.name, enforcement: 'disabled' }), 'policy.json');
+      mockOctokit.paginate.mockResolvedValue([existing]);
+      mockOctokit.request.mockResolvedValueOnce({ data: existing });
+
+      await run();
+
+      expect(mockOctokit.request).toHaveBeenCalledWith(`PUT ${policyRoute}`, {
+        ...target,
+        policy_id: 17,
+        name: policy.name,
+        enforcement: 'disabled'
+      });
+    });
+
+    test('previews one create and one update from deduplicated selector files resolved against base-path', async () => {
+      mockCore.getInput.mockImplementation(name => {
+        const inputs = { 'github-token': 'test-token', 'repositories-file': 'settings.yml', 'dry-run': 'true' };
+        return inputs[name] || '';
+      });
+      setMockFileContent('selector config', 'settings.yml');
+      setMockYamlContent(
+        {
+          owner: 'owner',
+          'base-path': 'config',
+          rules: [
+            { selector: { repos: ['repo1'] }, settings: { 'actions-policies-file': 'policy.json' } },
+            {
+              selector: { repos: ['repo1'] },
+              settings: { 'actions-policies-file': ['./policy.json', 'lockfile.json'] }
+            }
+          ]
+        },
+        'selector config'
+      );
+      setMockFileContent(JSON.stringify(policy), 'config/policy.json');
+      setMockFileContent(JSON.stringify(otherPolicy), 'config/lockfile.json');
+      mockOctokit.paginate.mockResolvedValue([existing]);
+      mockOctokit.request.mockResolvedValueOnce({ data: { ...existing, enforcement: 'disabled' } });
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([[`GET ${policyRoute}`, { ...target, policy_id: 17 }]]);
+      expect(mockCore.setOutput).toHaveBeenCalledWith('changed-repositories', '1');
+      const [, output] = mockCore.setOutput.mock.calls.find(([name]) => name === 'results');
+      expect(JSON.parse(output)[0].subResults).toEqual([
+        { kind: 'actions-policy-sync', status: 'changed', message: 'Would update Actions policy "PR metadata events"' },
+        { kind: 'actions-policy-sync', status: 'changed', message: 'Would create Actions policy "CI lockfile"' }
+      ]);
+    });
+
+    test('skips writes when the Actions policies endpoint is not accessible', async () => {
+      mockOctokit.paginate.mockRejectedValue(Object.assign(new Error('Not found'), { status: 404 }));
+
+      await run();
+
+      expect(mockOctokit.request).not.toHaveBeenCalled();
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining('endpoint unavailable or inaccessible'));
+      expect(mockCore.setOutput).toHaveBeenCalledWith('warning-repositories', '1');
+      expect(mockCore.setOutput).toHaveBeenCalledWith('changed-repositories', '0');
+    });
+
+    test('rejects malformed workflow targeting before making any policy API calls', async () => {
+      setMockFileContent(JSON.stringify({ ...policy, conditions: { workflow_paths: {} } }), 'policy.json');
+
+      await run();
+
+      expect(mockOctokit.paginate).not.toHaveBeenCalled();
+      expect(mockOctokit.request).not.toHaveBeenCalled();
+      expect(mockCore.warning).toHaveBeenCalledWith(
+        expect.stringContaining('Invalid Actions policy file "policy.json"')
+      );
+    });
+
+    test('does not retry a denied policy write and continues syncing other configured policies', async () => {
+      mockCore.getInput.mockImplementation(name => {
+        const inputs = {
+          'github-token': 'test-token',
+          repositories: 'owner/repo1',
+          'actions-policies-file': 'policy.json\nlockfile.json'
+        };
+        return inputs[name] || '';
+      });
+      setMockFileContent(JSON.stringify(otherPolicy), 'lockfile.json');
+      mockOctokit.request.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([
+        [`POST ${route}`, { ...target, ...policy }],
+        [`POST ${route}`, { ...target, ...otherPolicy }]
+      ]);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining('Forbidden'));
+      expect(mockCore.setOutput).toHaveBeenCalledWith('warning-repositories', '1');
+      expect(mockCore.setOutput).toHaveBeenCalledWith('changed-repositories', '1');
     });
   });
 
@@ -4483,7 +4670,7 @@ describe('Bulk GitHub Repository Settings Action', () => {
       await run();
 
       expect(mockCore.setFailed).toHaveBeenCalledWith(
-        'Action failed with error: At least one repository setting must be specified (or code-scanning must be true, or immutable-releases must be specified, or security settings must be specified, or topics must be provided, or labels or labels-file must be specified, or dependabot-yml must be specified, or gitignore must be specified, or rulesets-file must be specified, or pull-request-template must be specified, or workflow-files must be specified, or file-sync-source with file-sync-target must be specified, or autolinks-file must be specified, or environments must be specified, or copilot-instructions-md must be specified, or codeowners must be specified, or package-json-file with package-json-sync-scripts or package-json-sync-engines must be specified)'
+        'Action failed with error: At least one repository setting must be specified (or code-scanning must be true, or immutable-releases must be specified, or security settings must be specified, or topics must be provided, or labels or labels-file must be specified, or dependabot-yml must be specified, or gitignore must be specified, or rulesets-file must be specified, or actions-policies-file must be specified, or pull-request-template must be specified, or workflow-files must be specified, or file-sync-source with file-sync-target must be specified, or autolinks-file must be specified, or environments must be specified, or copilot-instructions-md must be specified, or codeowners must be specified, or package-json-file with package-json-sync-scripts or package-json-sync-engines must be specified)'
       );
     });
 

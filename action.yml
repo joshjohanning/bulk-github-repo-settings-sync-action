@@ -141,6 +141,9 @@ inputs:
     description: 'Delete all other rulesets besides those being synced'
     required: false
     default: 'false'
+  actions-policies-file:
+    description: 'Comma- or newline-separated paths to JSON files to create or update repository Actions policies by name. Matching selector rules combine and deduplicate paths. Inherited and unmanaged policies are not modified.'
+    required: false
   pull-request-template:
     description: 'Path to a pull request template file to sync to .github/pull_request_template.md in target repositories'
     required: false
