@@ -32,6 +32,7 @@ Please refer to the [release page](https://github.com/joshjohanning/bulk-github-
 - 🔄 **Sync dependabot.yml files** across repositories via pull requests
 - 🔄 **Sync .gitignore files** across repositories via pull requests (preserves repo-specific content)
 - 📋 **Sync repository rulesets** across repositories
+- **Sync repository Actions policies** for workflow execution protections
 - 📝 **Sync pull request templates** across repositories via pull requests
 - 🔧 **Sync workflow files** across repositories via pull requests
 - 🔗 **Sync autolink references** across repositories
@@ -117,7 +118,7 @@ repos:
 
 **Optional: `base-path`**
 
-Use the `base-path` top-level property to avoid repeating a common directory prefix for all file-path settings (e.g., `rulesets-file`, `dependabot-yml`, `gitignore`, `workflow-files`, `copilot-instructions-md`, `codeowners`, `package-json-file`, `pull-request-template`, `autolinks-file`, and `file-sync.source`). Relative paths in per-repo overrides are resolved relative to `base-path`. Absolute paths are left unchanged.
+Use the `base-path` top-level property to avoid repeating a common directory prefix for all file-path settings (e.g., `rulesets-file`, `actions-policies-file`, `dependabot-yml`, `gitignore`, `workflow-files`, `copilot-instructions-md`, `codeowners`, `package-json-file`, `pull-request-template`, `autolinks-file`, and `file-sync.source`). Relative paths in per-repo overrides are resolved relative to `base-path`. Absolute paths are left unchanged.
 
 ```yaml
 base-path: './settings-sync/repos/'
@@ -237,9 +238,9 @@ Use in workflow:
 
 **Settings Merging:**
 
-When a repository matches multiple rules, settings are merged in order. Later rules override earlier rules for the same setting, except `rulesets-file`: its paths are combined and deduplicated in rule order.
+When a repository matches multiple rules, settings are merged in order. Later rules override earlier rules for the same setting, except `rulesets-file` and `actions-policies-file`: their paths are combined and deduplicated in rule order.
 
-Each file remains a separate ruleset; ruleset JSON contents are not merged. Paths resolving to the same location, including relative/absolute aliases and `base-path`, are synced only once. Use YAML arrays for filenames containing commas or newlines. An empty list contributes no additional rulesets and does not remove files from earlier matching rules.
+Each file defines a separate ruleset or policy; JSON contents are not merged. Paths resolving to the same location, including relative/absolute aliases and `base-path`, are synced only once. Use YAML arrays for filenames containing commas or newlines. An empty list contributes no files and does not remove files from earlier matching rules.
 
 ```yaml
 # If repo1 matches both rules:
@@ -424,6 +425,49 @@ By default, syncing rulesets will create or update the specified rulesets by nam
 - In dry-run mode, shows which rulesets would be deleted without actually deleting them
 
 **Use case:** This is useful when you rename a ruleset and want to ensure only the configured rulesets exist, or when you want to enforce that repositories have exactly the specified ruleset configurations.
+
+### Repository Actions Policies
+
+Use `actions-policies-file` to create or update named [repository Actions policies](https://docs.github.com/en/rest/actions/policies#list-repository-actions-policies). Each JSON file defines one policy with a unique `name`, its `enforcement`, and optional `conditions` and `rules`. Pass comma- or newline-separated paths as an action input, or use a string or YAML array in `repositories-file` configuration.
+
+```yaml
+- uses: joshjohanning/bulk-github-repo-settings-sync-action@v2
+  with:
+    github-token: ${{ steps.app-token.outputs.token }}
+    repositories: 'my-org/repo1,my-org/repo2'
+    actions-policies-file: './config/policies/pr-metadata.json'
+    dry-run: true
+```
+
+For example, `pr-metadata.json` allows `pull_request_target` in an event policy scoped to a single workflow:
+
+```json
+{
+  "name": "PR metadata workflow events",
+  "enforcement": "active",
+  "conditions": {
+    "workflow_path": {
+      "include": [".github/workflows/pr-metadata.yml"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": ["pull_request_target"]
+      }
+    }
+  ]
+}
+```
+
+- A matching repository policy is updated only when configured fields differ. Unlisted policies are never deleted, and inherited organization and enterprise policies are never modified or overridden. Other applicable policies can still block an event; dry-run previews policy changes, not whether a workflow will run.
+- Omitting `workflow_path` targets all workflows on create and preserves existing targeting on update. For an explicit all-workflows condition, use `"include": ["~ALL"]` and `"exclude": []`.
+- Use a token authorized to administer Actions policies on the target repositories. If the policy API is unavailable or inaccessible, the action reports a warning and does not attempt to write policies.
+
+> [!WARNING]
+> Only allow [`pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target) when necessary. Do not check out or execute untrusted pull request code in a workflow with access to secrets or a privileged token.
 
 ### Syncing Pull Request Templates
 
@@ -1149,6 +1193,7 @@ The action sends the [`X-GitHub-Api-Version`](https://docs.github.com/rest/about
 | `gitignore-pr-title`                       | Title for pull requests when updating .gitignore                                                                                            | No       | `chore: update .gitignore`                |
 | `rulesets-file`                            | Comma- or newline-separated JSON paths for separate rulesets; matching selector rules combine and deduplicate paths                         | No       | -                                         |
 | `delete-unmanaged-rulesets`                | Delete all other rulesets besides those being synced                                                                                        | No       | `false`                                   |
+| `actions-policies-file`                    | Comma- or newline-separated JSON paths for repository Actions policies to create or update by name                                          | No       | -                                         |
 | `pull-request-template`                    | Path to a pull request template file to sync to `.github/pull_request_template.md` in target repositories                                   | No       | -                                         |
 | `pull-request-template-pr-title`           | Title for pull requests when updating pull request template                                                                                 | No       | `chore: update pull request template`     |
 | `workflow-files`                           | Comma- or newline-separated list of workflow file paths to sync to `.github/workflows/` in target repositories                              | No       | -                                         |
