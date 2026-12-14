@@ -189,11 +189,12 @@ function getValidMergeCommitTitle(currentTitle, message) {
   return 'PR_TITLE';
 }
 
-const ADDITIVE_FILE_PATH_CONFIG_KEYS = ['rulesets-file', 'actions-policies-file'];
+const ADDITIVE_FILE_PATH_CONFIG_KEYS = ['rulesets-file'];
 
 /** File-path config keys that should be resolved against base-path. */
 const FILE_PATH_CONFIG_KEYS = [
   ...ADDITIVE_FILE_PATH_CONFIG_KEYS,
+  'actions-settings-file',
   'dependabot-yml',
   'gitignore',
   'workflow-files',
@@ -3601,13 +3602,20 @@ function rulesConfigMatches(actual, expected, unorderedArrays = false) {
   );
 }
 
-function readActionsPolicyFile(filePath) {
-  const { name, enforcement, conditions, rules } = JSON.parse(fs.readFileSync(filePath, 'utf8')) ?? {};
+function validateActionsPolicy(config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('Each policy must be a JSON object');
+  }
+  const allowedKeys = new Set(['name', 'enforcement', 'conditions', 'rules']);
+  const unknownKey = Object.keys(config).find(key => !allowedKeys.has(key));
+  if (unknownKey) throw new Error(`Unknown policy field "${unknownKey}"`);
+
+  const { name, enforcement, conditions, rules } = config;
   if (typeof name !== 'string' || name.trim() === '') {
     throw new Error('Expected a non-empty policy name');
   }
-  if (!['active', 'disabled', 'evaluate'].includes(enforcement)) {
-    throw new Error('Policy enforcement must be "active", "disabled", or "evaluate"');
+  if (!['active', 'disabled'].includes(enforcement)) {
+    throw new Error('Repository Actions policy enforcement must be "active" or "disabled"');
   }
   if (rules !== undefined && !Array.isArray(rules)) {
     throw new Error('Policy rules must be an array');
@@ -3638,39 +3646,345 @@ function readActionsPolicyFile(filePath) {
     workflowPath = { include, exclude };
   }
 
+  const allowedEvents = new Set([
+    'branch_protection_rule',
+    'check_run',
+    'check_suite',
+    'create',
+    'delete',
+    'deployment',
+    'deployment_status',
+    'discussion',
+    'discussion_comment',
+    'fork',
+    'gollum',
+    'image_version',
+    'issue_comment',
+    'issues',
+    'label',
+    'merge_group',
+    'milestone',
+    'page_build',
+    'project',
+    'project_card',
+    'project_column',
+    'public',
+    'pull_request',
+    'pull_request_review',
+    'pull_request_review_comment',
+    'pull_request_target',
+    'push',
+    'registry_package',
+    'release',
+    'repository_dispatch',
+    'schedule',
+    'status',
+    'watch',
+    'workflow_call',
+    'workflow_dispatch',
+    'workflow_run'
+  ]);
+  const allowedActorTypes = new Set([
+    'User',
+    'Bot',
+    'Team',
+    'BusinessTeam',
+    'EnterpriseTeam',
+    'IntegrationInstallation',
+    'App',
+    'RepositoryRole'
+  ]);
+  const normalizedRules = (rules ?? []).map((rule, index) => {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+      throw new Error(`Policy rule ${index + 1} must be an object`);
+    }
+    if (rule.type === 'require_lockfile') {
+      if (Object.keys(rule).some(key => key !== 'type')) {
+        throw new Error(`require_lockfile rule ${index + 1} does not accept additional fields`);
+      }
+      return { type: 'require_lockfile' };
+    }
+    if (rule.type === 'restrict_action_events') {
+      const { allowed_events: events } = rule.parameters ?? {};
+      if (
+        Object.keys(rule).some(key => !['type', 'parameters'].includes(key)) ||
+        !rule.parameters ||
+        typeof rule.parameters !== 'object' ||
+        Array.isArray(rule.parameters) ||
+        Object.keys(rule.parameters).some(key => key !== 'allowed_events') ||
+        !Array.isArray(events) ||
+        events.some(event => typeof event !== 'string' || !allowedEvents.has(event))
+      ) {
+        throw new Error(`Invalid restrict_action_events rule ${index + 1}`);
+      }
+      return { type: rule.type, parameters: { allowed_events: events } };
+    }
+    if (rule.type === 'restrict_actions_actors') {
+      const { allowed_actors: actors } = rule.parameters ?? {};
+      if (
+        Object.keys(rule).some(key => !['type', 'parameters'].includes(key)) ||
+        !rule.parameters ||
+        typeof rule.parameters !== 'object' ||
+        Array.isArray(rule.parameters) ||
+        Object.keys(rule.parameters).some(key => key !== 'allowed_actors') ||
+        !Array.isArray(actors) ||
+        actors.some(
+          actor =>
+            !actor ||
+            typeof actor !== 'object' ||
+            Array.isArray(actor) ||
+            !Number.isSafeInteger(actor.id) ||
+            actor.id <= 0 ||
+            !allowedActorTypes.has(actor.type) ||
+            Object.keys(actor).some(key => !['id', 'type'].includes(key))
+        )
+      ) {
+        throw new Error(`Invalid restrict_actions_actors rule ${index + 1}`);
+      }
+      return { type: rule.type, parameters: { allowed_actors: actors } };
+    }
+    throw new Error(`Unsupported Actions policy rule type "${rule.type}"`);
+  });
+
   return {
     name,
     enforcement,
     ...(workflowPath && { conditions: { workflow_path: workflowPath } }),
-    ...(rules !== undefined && { rules })
+    ...(rules !== undefined && { rules: normalizedRules })
   };
 }
 
+function readActionsSettingsFile(filePath) {
+  const settings = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error('Expected a JSON object');
+  }
+
+  const sectionFields = {
+    permissions: ['enabled', 'allowed_actions', 'sha_pinning_required'],
+    selected_actions: ['github_owned_allowed', 'verified_allowed', 'patterns_allowed'],
+    access: ['access_level'],
+    artifact_and_log_retention: ['days'],
+    fork_pr_contributor_approval: ['approval_policy'],
+    fork_pr_workflows_private_repos: [
+      'run_workflows_from_fork_pull_requests',
+      'send_write_tokens_to_workflows',
+      'send_secrets_and_variables',
+      'require_approval_for_fork_pr_workflows'
+    ],
+    workflow_permissions: ['default_workflow_permissions', 'can_approve_pull_request_reviews']
+  };
+  const allowedKeys = new Set([...Object.keys(sectionFields), 'policies']);
+  const unknownSection = Object.keys(settings).find(key => !allowedKeys.has(key));
+  if (unknownSection) throw new Error(`Unknown Actions settings section "${unknownSection}"`);
+
+  for (const [section, allowedFields] of Object.entries(sectionFields)) {
+    if (settings[section] === undefined) continue;
+    const value = settings[section];
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error(`"${section}" must be a JSON object`);
+    }
+    const unknownField = Object.keys(value).find(key => !allowedFields.includes(key));
+    if (unknownField) throw new Error(`Unknown "${section}" field "${unknownField}"`);
+  }
+
+  const requireBooleanFields = (section, fields) => {
+    for (const field of fields) {
+      if (settings[section]?.[field] !== undefined && typeof settings[section][field] !== 'boolean') {
+        throw new Error(`"${section}.${field}" must be a boolean`);
+      }
+    }
+  };
+  requireBooleanFields('permissions', ['enabled', 'sha_pinning_required']);
+  requireBooleanFields('selected_actions', ['github_owned_allowed', 'verified_allowed']);
+  requireBooleanFields('fork_pr_workflows_private_repos', [
+    'run_workflows_from_fork_pull_requests',
+    'send_write_tokens_to_workflows',
+    'send_secrets_and_variables',
+    'require_approval_for_fork_pr_workflows'
+  ]);
+  requireBooleanFields('workflow_permissions', ['can_approve_pull_request_reviews']);
+
+  if (
+    settings.permissions?.allowed_actions !== undefined &&
+    !['all', 'local_only', 'selected'].includes(settings.permissions.allowed_actions)
+  ) {
+    throw new Error('"permissions.allowed_actions" must be "all", "local_only", or "selected"');
+  }
+  if (
+    settings.selected_actions?.patterns_allowed !== undefined &&
+    (!Array.isArray(settings.selected_actions.patterns_allowed) ||
+      settings.selected_actions.patterns_allowed.some(pattern => typeof pattern !== 'string'))
+  ) {
+    throw new Error('"selected_actions.patterns_allowed" must be an array of strings');
+  }
+  if (settings.access && !['none', 'user', 'organization'].includes(settings.access.access_level)) {
+    throw new Error('"access.access_level" must be "none", "user", or "organization"');
+  }
+  if (
+    settings.artifact_and_log_retention !== undefined &&
+    (!Number.isSafeInteger(settings.artifact_and_log_retention.days) || settings.artifact_and_log_retention.days < 1)
+  ) {
+    throw new Error('"artifact_and_log_retention.days" must be a positive integer');
+  }
+  if (
+    settings.fork_pr_contributor_approval !== undefined &&
+    !['first_time_contributors_new_to_github', 'first_time_contributors', 'all_external_contributors'].includes(
+      settings.fork_pr_contributor_approval.approval_policy
+    )
+  ) {
+    throw new Error(
+      '"fork_pr_contributor_approval.approval_policy" must be "first_time_contributors_new_to_github", "first_time_contributors", or "all_external_contributors"'
+    );
+  }
+  if (
+    settings.workflow_permissions?.default_workflow_permissions !== undefined &&
+    !['read', 'write'].includes(settings.workflow_permissions.default_workflow_permissions)
+  ) {
+    throw new Error('"workflow_permissions.default_workflow_permissions" must be "read" or "write"');
+  }
+  if (settings.policies !== undefined && !Array.isArray(settings.policies)) {
+    throw new Error('"policies" must be an array');
+  }
+  const policies = (settings.policies ?? []).map(validateActionsPolicy);
+  const policyNames = policies.map(policy => policy.name);
+  if (new Set(policyNames).size !== policyNames.length) {
+    throw new Error('Policy names must be unique within the Actions settings file');
+  }
+  if (
+    !policies.length &&
+    !Object.keys(sectionFields).some(section => Object.keys(settings[section] ?? {}).length > 0)
+  ) {
+    throw new Error('Configure at least one Actions setting or policy');
+  }
+
+  return { ...settings, policies };
+}
+
+async function syncActionsSetting(octokit, repository, section, route, desired, fields, dryRun) {
+  if (!desired || Object.keys(desired).length === 0) return { success: true, unchanged: true };
+  const [owner, repo] = repository.split('/');
+  try {
+    const { data: current } = await octokit.request(`GET ${route}`, { owner, repo });
+    const changes = Object.entries(desired).filter(([key, value]) => !rulesConfigMatches(current[key], value, true));
+    if (changes.length === 0) return { success: true, unchanged: true, current };
+
+    const body = Object.fromEntries(
+      fields
+        .filter(field => Object.hasOwn(desired, field) || current[field] !== undefined)
+        .map(field => [field, Object.hasOwn(desired, field) ? desired[field] : current[field]])
+    );
+    if (!dryRun) await octokit.request(`PUT ${route}`, { owner, repo, ...body });
+
+    const message = `${dryRun ? 'Would update' : 'Updated'} Actions ${section} (${changes
+      .map(([key]) => key)
+      .join(', ')})`;
+    core.info(`  ${message}`);
+    return { success: true, changed: true, current: { ...current, ...body }, message };
+  } catch (error) {
+    const message = `Could not sync Actions ${section} for ${repository}: ${error.message}`;
+    core.warning(`  ⚠️  ${message}`);
+    return {
+      success: false,
+      message,
+      subResult: createSubResult('actions-settings-sync', SubResultStatus.WARNING, message)
+    };
+  }
+}
+
+async function syncActionsSettings(octokit, repository, settings, dryRun) {
+  const [owner, repo] = repository.split('/');
+  const subResults = [];
+  const syncEndpoint = async (section, route, desired, fields) => {
+    const result = await syncActionsSetting(octokit, repository, section, route, desired, fields, dryRun);
+    if (result.changed)
+      subResults.push(createSubResult('actions-settings-sync', SubResultStatus.CHANGED, result.message));
+    if (result.subResult) subResults.push(result.subResult);
+    return result;
+  };
+
+  const permissions = await syncEndpoint(
+    'permissions',
+    '/repos/{owner}/{repo}/actions/permissions',
+    settings.permissions,
+    ['enabled', 'allowed_actions', 'sha_pinning_required']
+  );
+  if (settings.selected_actions && Object.keys(settings.selected_actions).length > 0) {
+    let allowedActions = permissions.current?.allowed_actions;
+    if (settings.permissions?.allowed_actions === undefined) {
+      try {
+        const { data } = await octokit.request('GET /repos/{owner}/{repo}/actions/permissions', { owner, repo });
+        allowedActions = data.allowed_actions;
+      } catch (error) {
+        const message = `Could not verify selected Actions settings for ${repository}: ${error.message}`;
+        core.warning(`  ⚠️  ${message}`);
+        subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
+      }
+    }
+    if (allowedActions !== 'selected') {
+      const message = `Skipped selected Actions for ${repository}: set permissions.allowed_actions to "selected" first`;
+      core.warning(`  ⚠️  ${message}`);
+      subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
+    } else {
+      await syncEndpoint(
+        'selected actions',
+        '/repos/{owner}/{repo}/actions/permissions/selected-actions',
+        settings.selected_actions,
+        ['github_owned_allowed', 'verified_allowed', 'patterns_allowed']
+      );
+    }
+  }
+
+  const endpoints = [
+    ['outside access', '/repos/{owner}/{repo}/actions/permissions/access', settings.access, ['access_level']],
+    [
+      'artifact and log retention',
+      '/repos/{owner}/{repo}/actions/permissions/artifact-and-log-retention',
+      settings.artifact_and_log_retention,
+      ['days']
+    ],
+    [
+      'fork PR contributor approval',
+      '/repos/{owner}/{repo}/actions/permissions/fork-pr-contributor-approval',
+      settings.fork_pr_contributor_approval,
+      ['approval_policy']
+    ],
+    [
+      'private repository fork PR workflows',
+      '/repos/{owner}/{repo}/actions/permissions/fork-pr-workflows-private-repos',
+      settings.fork_pr_workflows_private_repos,
+      [
+        'run_workflows_from_fork_pull_requests',
+        'send_write_tokens_to_workflows',
+        'send_secrets_and_variables',
+        'require_approval_for_fork_pr_workflows'
+      ]
+    ]
+  ];
+  for (const [section, route, desired, fields] of endpoints) {
+    await syncEndpoint(section, route, desired, fields);
+  }
+
+  if (settings.policies?.length > 0) {
+    subResults.push(...(await syncRepositoryActionsPolicies(octokit, repository, settings.policies, dryRun)));
+  }
+  return subResults;
+}
+
 /**
- * Create or update only the named repository Actions policies from JSON files.
+ * Create or update only the named repository Actions policies from configuration.
  * @param {Octokit} octokit - Octokit instance
  * @param {string} repository - Repository in "owner/repo" format
- * @param {string[]} filePaths - Paths to local policy JSON files
+ * @param {Object[]} policyConfigs - Policy objects from the Actions settings file
  * @param {boolean} dryRun - Preview changes without writing
  * @returns {Promise<Object[]>} Reportable sync sub-results
  */
-async function syncRepositoryActionsPolicies(octokit, repository, filePaths, dryRun) {
+async function syncRepositoryActionsPolicies(octokit, repository, policyConfigs, dryRun) {
   const [owner, repo] = repository.split('/');
   const warn = message => {
     core.warning(`  ⚠️  ${message}`);
     return createSubResult('actions-policy-sync', SubResultStatus.WARNING, message);
   };
-
-  const configs = new Map();
-  for (const filePath of filePaths) {
-    try {
-      const config = readActionsPolicyFile(filePath);
-      if (configs.has(config.name)) throw new Error(`Duplicate Actions policy name "${config.name}"`);
-      configs.set(config.name, config);
-    } catch (error) {
-      return [warn(`Invalid Actions policy file "${filePath}": ${error.message}`)];
-    }
-  }
 
   const route = '/repos/{owner}/{repo}/actions/policies';
   let policies;
@@ -3682,7 +3996,7 @@ async function syncRepositoryActionsPolicies(octokit, repository, filePaths, dry
   }
 
   const subResults = [];
-  for (const config of configs.values()) {
+  for (const config of policyConfigs) {
     try {
       const matches = policies.filter(policy => policy.source_type === 'Repository' && policy.name === config.name);
       if (matches.length > 1) throw new Error('More than one repository policy has this name');
@@ -5716,11 +6030,11 @@ export async function run() {
     const gitignore = core.getInput('gitignore');
     const gitignorePrTitle = core.getInput('gitignore-pr-title') || 'chore: update .gitignore';
 
-    // Get ruleset and Actions policy settings
+    // Get ruleset and Actions settings
     const rulesetsFileInput = core.getInput('rulesets-file');
     const rulesetsFiles = rulesetsFileInput ? parseRulesetsFileValue(rulesetsFileInput) : [];
     const deleteUnmanagedRulesets = getBooleanInput('delete-unmanaged-rulesets');
-    const actionsPoliciesFiles = parseConfigFilePaths('actions-policies-file', core.getInput('actions-policies-file'));
+    const actionsSettingsFile = core.getInput('actions-settings-file');
 
     // Get pull request template settings
     const pullRequestTemplate = core.getInput('pull-request-template');
@@ -5808,7 +6122,7 @@ export async function run() {
       dependabotYml ||
       gitignore ||
       rulesetsFiles.length > 0 ||
-      actionsPoliciesFiles.length > 0 ||
+      actionsSettingsFile ||
       pullRequestTemplate ||
       (workflowFiles && workflowFiles.length > 0) ||
       globalFileSync.length > 0 ||
@@ -5824,7 +6138,7 @@ export async function run() {
       (packageJsonFile && (syncScripts || syncEngines));
     if (!hasSettings) {
       throw new Error(
-        'At least one repository setting must be specified (or code-scanning must be true, or immutable-releases must be specified, or security settings must be specified, or topics must be provided, or labels or labels-file must be specified, or dependabot-yml must be specified, or gitignore must be specified, or rulesets-file must be specified, or actions-policies-file must be specified, or pull-request-template must be specified, or workflow-files must be specified, or file-sync-source with file-sync-target must be specified, or autolinks-file must be specified, or environments must be specified, or copilot-instructions-md must be specified, or codeowners must be specified, or package-json-file with package-json-sync-scripts or package-json-sync-engines must be specified)'
+        'At least one repository setting must be specified (or code-scanning must be true, or immutable-releases must be specified, or security settings must be specified, or topics must be provided, or labels or labels-file must be specified, or dependabot-yml must be specified, or gitignore must be specified, or rulesets-file must be specified, or actions-settings-file must be specified, or pull-request-template must be specified, or workflow-files must be specified, or file-sync-source with file-sync-target must be specified, or autolinks-file must be specified, or environments must be specified, or copilot-instructions-md must be specified, or codeowners must be specified, or package-json-file with package-json-sync-scripts or package-json-sync-engines must be specified)'
       );
     }
 
@@ -5875,8 +6189,8 @@ export async function run() {
     if (rulesetsFiles.length > 0) {
       core.info(`Repository rulesets will be synced from: ${rulesetsFiles.join(', ')}`);
     }
-    if (actionsPoliciesFiles.length > 0) {
-      core.info(`Repository Actions policies will be synced from: ${actionsPoliciesFiles.join(', ')}`);
+    if (actionsSettingsFile) {
+      core.info(`Repository Actions settings will be synced from: ${actionsSettingsFile}`);
     }
     if (pullRequestTemplate) {
       core.info(`Pull request template will be synced from: ${pullRequestTemplate}`);
@@ -6069,10 +6383,8 @@ export async function run() {
         repo,
         deleteUnmanagedRulesets
       );
-      const repoActionsPoliciesFiles =
-        repoConfig['actions-policies-file'] === undefined
-          ? actionsPoliciesFiles
-          : parseConfigFilePaths('actions-policies-file', repoConfig['actions-policies-file'], repo);
+      const repoActionsSettingsFile =
+        repoConfig['actions-settings-file'] === undefined ? actionsSettingsFile : repoConfig['actions-settings-file'];
 
       // Handle repo-specific pull-request-template
       const repoPullRequestTemplate =
@@ -6093,7 +6405,7 @@ export async function run() {
         repoConfig['autolinks-file'] !== undefined ? repoConfig['autolinks-file'] : autolinksFile;
 
       // Handle repo-specific SHA pinning for actions
-      const repoActionsShaPinningRequired = coerceBooleanConfig(
+      let repoActionsShaPinningRequired = coerceBooleanConfig(
         repoConfig['actions-sha-pinning-required'],
         'actions-sha-pinning-required',
         repo,
@@ -6252,6 +6564,32 @@ export async function run() {
         continue;
       }
 
+      let repoActionsSettings = null;
+      if (repoActionsSettingsFile) {
+        try {
+          if (typeof repoActionsSettingsFile !== 'string') {
+            throw new Error('Expected a file path string');
+          }
+          repoActionsSettings = readActionsSettingsFile(repoActionsSettingsFile);
+          if (repoActionsSettings.permissions && repoActionsShaPinningRequired != null) {
+            if (!Object.hasOwn(repoActionsSettings.permissions, 'sha_pinning_required')) {
+              repoActionsSettings.permissions.sha_pinning_required = repoActionsShaPinningRequired;
+            }
+            repoActionsShaPinningRequired = null;
+          }
+          if (repoActionsSettings.workflow_permissions) {
+            for (const [key, value] of Object.entries(repoActionsSettings.workflow_permissions)) {
+              repoWorkflowPermissions[key] = value;
+            }
+          }
+        } catch (error) {
+          const message = `Invalid Actions settings file for ${repo}: ${error.message}`;
+          core.warning(`  ⚠️  ${message}`);
+          result.hasWarnings = true;
+          result.subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
+        }
+      }
+
       // TODO(v3): Remove legacy sync warning properties (e.g., dependabotSyncWarning, gitignoreSyncWarning)
       // and hasWarnings assignments below once consumers use subResults directly.
       // See: https://github.com/joshjohanning/bulk-github-repo-settings-sync-action/pull/120
@@ -6387,11 +6725,11 @@ export async function run() {
         }
       }
 
-      if (repoActionsPoliciesFiles.length > 0) {
-        core.info('  Checking repository Actions policies...');
-        result.subResults.push(
-          ...(await syncRepositoryActionsPolicies(octokit, repo, repoActionsPoliciesFiles, dryRun))
-        );
+      if (repoActionsSettings) {
+        core.info('  Checking repository Actions settings...');
+        const apiActionsSettings = { ...repoActionsSettings };
+        delete apiActionsSettings.workflow_permissions;
+        result.subResults.push(...(await syncActionsSettings(octokit, repo, apiActionsSettings, dryRun)));
       }
 
       // Sync pull request template if specified
