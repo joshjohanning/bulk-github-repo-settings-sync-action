@@ -28,6 +28,7 @@ rules:
       immutable-releases: true
       dependabot-yml: './config/dependabot/npm-actions.yml'
       rulesets-file: './config/rulesets/strict-ruleset.json'
+      actions-settings-file: './sample-configuration/actions-settings.json'
       workflow-files: './config/workflows/platform-ci.yml,./config/workflows/release.yml'
       copilot-instructions-md: './config/copilot/platform-instructions.md'
       codeowners: './config/CODEOWNERS.template'

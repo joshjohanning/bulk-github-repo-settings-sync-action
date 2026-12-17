@@ -141,6 +141,9 @@ inputs:
     description: 'Delete all other rulesets besides those being synced'
     required: false
     default: 'false'
+  actions-settings-file:
+    description: 'Path to a JSON file containing repository Actions settings and named policies. Inherited policies are not modified.'
+    required: false
   pull-request-template:
     description: 'Path to a pull request template file to sync to .github/pull_request_template.md in target repositories'
     required: false

@@ -32,6 +32,7 @@ Please refer to the [release page](https://github.com/joshjohanning/bulk-github-
 - 🔄 **Sync dependabot.yml files** across repositories via pull requests
 - 🔄 **Sync .gitignore files** across repositories via pull requests (preserves repo-specific content)
 - 📋 **Sync repository rulesets** across repositories
+- **Sync repository Actions policies** for workflow execution protections
 - 📝 **Sync pull request templates** across repositories via pull requests
 - 🔧 **Sync workflow files** across repositories via pull requests
 - 🔗 **Sync autolink references** across repositories
@@ -117,7 +118,7 @@ repos:
 
 **Optional: `base-path`**
 
-Use the `base-path` top-level property to avoid repeating a common directory prefix for all file-path settings (e.g., `rulesets-file`, `dependabot-yml`, `gitignore`, `workflow-files`, `copilot-instructions-md`, `codeowners`, `package-json-file`, `pull-request-template`, `autolinks-file`, and `file-sync.source`). Relative paths in per-repo overrides are resolved relative to `base-path`. Absolute paths are left unchanged.
+Use the `base-path` top-level property to avoid repeating a common directory prefix for all file-path settings (e.g., `rulesets-file`, `actions-settings-file`, `dependabot-yml`, `gitignore`, `workflow-files`, `copilot-instructions-md`, `codeowners`, `package-json-file`, `pull-request-template`, `autolinks-file`, and `file-sync.source`). Relative paths in per-repo overrides are resolved relative to `base-path`. Absolute paths are left unchanged.
 
 ```yaml
 base-path: './settings-sync/repos/'
@@ -239,7 +240,7 @@ Use in workflow:
 
 When a repository matches multiple rules, settings are merged in order. Later rules override earlier rules for the same setting, except `rulesets-file`: its paths are combined and deduplicated in rule order.
 
-Each file remains a separate ruleset; ruleset JSON contents are not merged. Paths resolving to the same location, including relative/absolute aliases and `base-path`, are synced only once. Use YAML arrays for filenames containing commas or newlines. An empty list contributes no additional rulesets and does not remove files from earlier matching rules.
+Each file defines a separate ruleset or policy; JSON contents are not merged. Paths resolving to the same location, including relative/absolute aliases and `base-path`, are synced only once. Use YAML arrays for filenames containing commas or newlines. An empty list contributes no files and does not remove files from earlier matching rules.
 
 ```yaml
 # If repo1 matches both rules:
@@ -424,6 +425,94 @@ By default, syncing rulesets will create or update the specified rulesets by nam
 - In dry-run mode, shows which rulesets would be deleted without actually deleting them
 
 **Use case:** This is useful when you rename a ruleset and want to ensure only the configured rulesets exist, or when you want to enforce that repositories have exactly the specified ruleset configurations.
+
+### Repository Actions Settings and Policies
+
+Use one `actions-settings-file` JSON document to configure the repository-level Actions permission settings documented in GitHub's [REST API](https://docs.github.com/en/rest/actions/permissions). It can contain any of the sections below, and a `policies` array for [repository Actions policies](https://docs.github.com/en/rest/actions/policies#list-repository-actions-policies). Sections and fields are optional; omitted fields are left unchanged. This input accepts one file path, which can be set directly or under a selector in `repositories-file`.
+
+```yaml
+- uses: joshjohanning/bulk-github-repo-settings-sync-action@v2
+  with:
+    github-token: ${{ steps.app-token.outputs.token }}
+    repositories: 'my-org/repo1,my-org/repo2'
+    actions-settings-file: './config/actions-settings.json'
+    dry-run: true
+```
+
+The settings document supports:
+
+```json
+{
+  "permissions": {
+    "enabled": true,
+    "allowed_actions": "selected",
+    "sha_pinning_required": true
+  },
+  "selected_actions": {
+    "github_owned_allowed": true,
+    "verified_allowed": true,
+    "patterns_allowed": ["actions/*", "my-org/*"]
+  },
+  "access": { "access_level": "organization" },
+  "artifact_and_log_retention": { "days": 30 },
+  "fork_pr_contributor_approval": { "approval_policy": "first_time_contributors" },
+  "fork_pr_workflows_private_repos": {
+    "run_workflows_from_fork_pull_requests": true,
+    "send_write_tokens_to_workflows": false,
+    "send_secrets_and_variables": false,
+    "require_approval_for_fork_pr_workflows": true
+  },
+  "workflow_permissions": {
+    "default_workflow_permissions": "read",
+    "can_approve_pull_request_reviews": false
+  },
+  "policies": [
+    {
+      "name": "PR metadata workflow events",
+      "enforcement": "active",
+      "conditions": {
+        "workflow_path": {
+          "include": [".github/workflows/pr-metadata.yml"],
+          "exclude": []
+        }
+      },
+      "rules": [
+        {
+          "type": "restrict_action_events",
+          "parameters": { "allowed_events": ["pull_request_target"] }
+        }
+      ]
+    },
+    {
+      "name": "Require lockfiles",
+      "enforcement": "active",
+      "rules": [{ "type": "require_lockfile" }]
+    },
+    {
+      "name": "Restrict permitted action actors",
+      "enforcement": "active",
+      "rules": [
+        {
+          "type": "restrict_actions_actors",
+          "parameters": { "allowed_actors": [{ "id": 123456, "type": "Team" }] }
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `permissions` configures whether Actions is enabled, which actions may run, and SHA pinning. `selected_actions` is applied only when the effective `allowed_actions` value is `selected`. When the file enables Actions on a repository where it is disabled, Actions is enabled only after the other configured settings (including `workflow_permissions` and the `selected_actions` allowlist) and policies are applied; if any of them fail, Actions stays disabled and the repository is reported as failed. Because the `selected_actions` allowlist can only be written after `allowed_actions` is `selected`, enabling together with a switch to `selected` happens first, and a later failure is reported as a failed repository.
+- `access` controls whether workflows in other repositories can use actions and reusable workflows from this repository (`none`, `user`, `organization`, or `enterprise`). It applies only to private and internal repositories; see [GitHub's documentation](https://docs.github.com/en/rest/actions/permissions#set-the-level-of-access-for-workflows-outside-of-the-repository). The retention, fork contributor approval, and private-repository fork workflow sections map to their corresponding repository Actions permissions endpoints.
+- `workflow_permissions` configures the default `GITHUB_TOKEN` permissions and pull-request approval setting. The existing individual inputs for workflow permissions and SHA pinning remain supported; values explicitly set in this file take precedence.
+- `policies` accepts the documented `restrict_action_events`, `restrict_actions_actors`, and `require_lockfile` policy rules, with `active` or `disabled` enforcement (`evaluate` is not available for repository policies). A matching repository policy is updated only when configured fields differ. Unlisted policies are never deleted, and inherited organization and enterprise policies are never modified or overridden. Other applicable policies can still block an event; dry-run previews policy changes, not whether a workflow will run.
+- Actor IDs for `restrict_actions_actors` are numeric GitHub actor IDs; replace the example ID with the intended user, team, or app ID.
+- Omitting `workflow_path` targets all workflows on create and preserves existing targeting on update. For an explicit all-workflows condition, use `"include": ["~ALL"]` and `"exclude": []`.
+- Use a token authorized to administer the configured Actions settings on target repositories. If a settings or policy API is unavailable or inaccessible, the action reports a warning. Organization or enterprise restrictions remain authoritative and cannot be overridden by repository settings.
+- The file is validated before any changes are made to a repository. If it is missing, is not valid JSON, or contains invalid settings, that repository is reported as failed and none of its settings are changed, including the individual SHA-pinning and workflow-permission inputs.
+
+> [!WARNING]
+> Only allow [`pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target) when necessary. Do not check out or execute untrusted pull request code in a workflow with access to secrets or a privileged token.
 
 ### Syncing Pull Request Templates
 
@@ -1149,6 +1238,7 @@ The action sends the [`X-GitHub-Api-Version`](https://docs.github.com/rest/about
 | `gitignore-pr-title`                       | Title for pull requests when updating .gitignore                                                                                            | No       | `chore: update .gitignore`                |
 | `rulesets-file`                            | Comma- or newline-separated JSON paths for separate rulesets; matching selector rules combine and deduplicate paths                         | No       | -                                         |
 | `delete-unmanaged-rulesets`                | Delete all other rulesets besides those being synced                                                                                        | No       | `false`                                   |
+| `actions-settings-file`                    | Path to a JSON file containing repository Actions settings and named policies                                                               | No       | -                                         |
 | `pull-request-template`                    | Path to a pull request template file to sync to `.github/pull_request_template.md` in target repositories                                   | No       | -                                         |
 | `pull-request-template-pr-title`           | Title for pull requests when updating pull request template                                                                                 | No       | `chore: update pull request template`     |
 | `workflow-files`                           | Comma- or newline-separated list of workflow file paths to sync to `.github/workflows/` in target repositories                              | No       | -                                         |
