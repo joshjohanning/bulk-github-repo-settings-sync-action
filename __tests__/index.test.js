@@ -669,6 +669,101 @@ describe('Bulk GitHub Repository Settings Action', () => {
       expect(mockCore.warning).toHaveBeenCalledWith(
         expect.stringContaining('Repository Actions policy enforcement must be "active" or "disabled"')
       );
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '1');
+    });
+
+    test('fails the repository without applying any settings or legacy inputs when the file is invalid', async () => {
+      mockCore.getInput.mockImplementation(name => {
+        const inputs = {
+          'github-token': 'test-token',
+          repositories: 'owner/repo1',
+          'actions-settings-file': settingsPath,
+          'allow-squash-merge': 'false',
+          'actions-sha-pinning-required': 'true',
+          'actions-default-workflow-permissions': 'write'
+        };
+        return inputs[name] || '';
+      });
+      setMockFileContent('{ "permissions": { "enabled": true }', settingsPath);
+
+      await run();
+
+      expect(mockOctokit.rest.repos.get).not.toHaveBeenCalled();
+      expect(mockOctokit.rest.repos.update).not.toHaveBeenCalled();
+      expect(mockOctokit.request).not.toHaveBeenCalled();
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '1');
+      expect(mockCore.setFailed).toHaveBeenCalledWith('1 repository failed to update');
+    });
+
+    test('enables Actions only after the configured policies are applied', async () => {
+      setMockFileContent(JSON.stringify({ permissions: { enabled: true }, policies: [otherPolicy] }), settingsPath);
+      mockOctokit.request.mockResolvedValueOnce({ data: { enabled: false } }).mockResolvedValue({});
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([
+        ['GET /repos/{owner}/{repo}/actions/permissions', target],
+        [`POST ${route}`, { ...target, ...otherPolicy }],
+        ['PUT /repos/{owner}/{repo}/actions/permissions', { ...target, enabled: true }]
+      ]);
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '0');
+    });
+
+    test('does not enable Actions when a configured policy cannot be applied', async () => {
+      setMockFileContent(JSON.stringify({ permissions: { enabled: true }, policies: [otherPolicy] }), settingsPath);
+      mockOctokit.request
+        .mockResolvedValueOnce({ data: { enabled: false } })
+        .mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([
+        ['GET /repos/{owner}/{repo}/actions/permissions', target],
+        [`POST ${route}`, { ...target, ...otherPolicy }]
+      ]);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining('Did not enable Actions for owner/repo1'));
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '1');
+    });
+
+    test('reports a failure when Actions is enabled with selected actions but the allowlist cannot be applied', async () => {
+      setMockFileContent(
+        JSON.stringify({
+          permissions: { enabled: true, allowed_actions: 'selected' },
+          selected_actions: { github_owned_allowed: true }
+        }),
+        settingsPath
+      );
+      mockOctokit.request.mockImplementation(async request => {
+        if (request === 'GET /repos/{owner}/{repo}/actions/permissions') return { data: { enabled: false } };
+        if (request === 'GET /repos/{owner}/{repo}/actions/permissions/selected-actions') {
+          throw Object.assign(new Error('Forbidden'), { status: 403 });
+        }
+        return {};
+      });
+
+      await run();
+
+      expect(mockOctokit.request).toHaveBeenCalledWith('PUT /repos/{owner}/{repo}/actions/permissions', {
+        ...target,
+        enabled: true,
+        allowed_actions: 'selected'
+      });
+      expect(mockCore.warning).toHaveBeenCalledWith(
+        expect.stringContaining('Actions was enabled for owner/repo1, but other configured Actions settings')
+      );
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '1');
+    });
+
+    test('accepts the enterprise access level for workflows outside the repository', async () => {
+      setMockFileContent(JSON.stringify({ access: { access_level: 'enterprise' } }), settingsPath);
+      mockOctokit.request.mockResolvedValueOnce({ data: { access_level: 'none' } }).mockResolvedValue({});
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([
+        ['GET /repos/{owner}/{repo}/actions/permissions/access', target],
+        ['PUT /repos/{owner}/{repo}/actions/permissions/access', { ...target, access_level: 'enterprise' }]
+      ]);
     });
 
     test('does not retry a denied policy write and continues syncing other configured policies', async () => {

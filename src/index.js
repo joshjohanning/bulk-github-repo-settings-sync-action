@@ -3818,8 +3818,8 @@ function readActionsSettingsFile(filePath) {
   ) {
     throw new Error('"selected_actions.patterns_allowed" must be an array of strings');
   }
-  if (settings.access && !['none', 'user', 'organization'].includes(settings.access.access_level)) {
-    throw new Error('"access.access_level" must be "none", "user", or "organization"');
+  if (settings.access && !['none', 'user', 'organization', 'enterprise'].includes(settings.access.access_level)) {
+    throw new Error('"access.access_level" must be "none", "user", "organization", or "enterprise"');
   }
   if (
     settings.artifact_and_log_retention !== undefined &&
@@ -3861,11 +3861,11 @@ function readActionsSettingsFile(filePath) {
   return { ...settings, policies };
 }
 
-async function syncActionsSetting(octokit, repository, section, route, desired, fields, dryRun) {
+async function syncActionsSetting(octokit, repository, section, route, desired, fields, dryRun, knownCurrent) {
   if (!desired || Object.keys(desired).length === 0) return { success: true, unchanged: true };
   const [owner, repo] = repository.split('/');
   try {
-    const { data: current } = await octokit.request(`GET ${route}`, { owner, repo });
+    const current = knownCurrent ?? (await octokit.request(`GET ${route}`, { owner, repo })).data;
     const changes = Object.entries(desired).filter(([key, value]) => !rulesConfigMatches(current[key], value, true));
     if (changes.length === 0) return { success: true, unchanged: true, current };
 
@@ -3892,39 +3892,67 @@ async function syncActionsSetting(octokit, repository, section, route, desired, 
   }
 }
 
+/**
+ * Sync API-backed repository Actions settings and named policies.
+ * When the sync would enable Actions on a disabled repository, enabling is deferred until the other
+ * configured controls succeed, so a repository is never left enabled without its requested restrictions.
+ * @param {Octokit} octokit - Octokit instance
+ * @param {string} repository - Repository in "owner/repo" format
+ * @param {Object} settings - Validated Actions settings (without workflow_permissions)
+ * @param {boolean} dryRun - Preview changes without writing
+ * @returns {Promise<{ subResults: Object[], error?: string }>} Sub-results, plus an error when the sync left
+ *   the repository without its requested restrictions
+ */
 async function syncActionsSettings(octokit, repository, settings, dryRun) {
   const [owner, repo] = repository.split('/');
   const subResults = [];
-  const syncEndpoint = async (section, route, desired, fields) => {
-    const result = await syncActionsSetting(octokit, repository, section, route, desired, fields, dryRun);
+  let controlFailed = false;
+  const warn = message => {
+    core.warning(`  ⚠️  ${message}`);
+    subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
+  };
+  const syncEndpoint = async (section, route, desired, fields, knownCurrent) => {
+    const result = await syncActionsSetting(octokit, repository, section, route, desired, fields, dryRun, knownCurrent);
     if (result.changed)
       subResults.push(createSubResult('actions-settings-sync', SubResultStatus.CHANGED, result.message));
     if (result.subResult) subResults.push(result.subResult);
+    if (!result.success) controlFailed = true;
     return result;
   };
 
-  const permissions = await syncEndpoint(
-    'permissions',
-    '/repos/{owner}/{repo}/actions/permissions',
-    settings.permissions,
-    ['enabled', 'allowed_actions', 'sha_pinning_required']
-  );
-  if (settings.selected_actions && Object.keys(settings.selected_actions).length > 0) {
-    let allowedActions = permissions.current?.allowed_actions;
-    if (settings.permissions?.allowed_actions === undefined) {
-      try {
-        const { data } = await octokit.request('GET /repos/{owner}/{repo}/actions/permissions', { owner, repo });
-        allowedActions = data.allowed_actions;
-      } catch (error) {
-        const message = `Could not verify selected Actions settings for ${repository}: ${error.message}`;
-        core.warning(`  ⚠️  ${message}`);
-        subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
-      }
+  const permissionsRoute = '/repos/{owner}/{repo}/actions/permissions';
+  const permissionFields = ['enabled', 'allowed_actions', 'sha_pinning_required'];
+  const hasPermissions = settings.permissions && Object.keys(settings.permissions).length > 0;
+  const hasSelectedActions = settings.selected_actions && Object.keys(settings.selected_actions).length > 0;
+
+  let currentPermissions;
+  let permissionsReadable = true;
+  if (hasPermissions || hasSelectedActions) {
+    try {
+      ({ data: currentPermissions } = await octokit.request(`GET ${permissionsRoute}`, { owner, repo }));
+    } catch (error) {
+      permissionsReadable = false;
+      controlFailed = true;
+      warn(`Could not sync Actions permissions for ${repository}: ${error.message}`);
     }
-    if (allowedActions !== 'selected') {
-      const message = `Skipped selected Actions for ${repository}: set permissions.allowed_actions to "selected" first`;
-      core.warning(`  ⚠️  ${message}`);
-      subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
+  }
+
+  const desiredAllowedActions = settings.permissions?.allowed_actions ?? currentPermissions?.allowed_actions;
+  const enabling = settings.permissions?.enabled === true && currentPermissions?.enabled !== true;
+  // The selected-actions allowlist can only be written once allowed_actions is "selected", so enabling
+  // cannot be deferred past the allowlist when the sync is also switching to "selected".
+  const switchingToSelected =
+    hasSelectedActions && desiredAllowedActions === 'selected' && currentPermissions?.allowed_actions !== 'selected';
+  const deferPermissions = permissionsReadable && hasPermissions && enabling && !switchingToSelected;
+  const enabledBeforeControls = permissionsReadable && hasPermissions && enabling && switchingToSelected;
+
+  if (permissionsReadable && hasPermissions && !deferPermissions) {
+    await syncEndpoint('permissions', permissionsRoute, settings.permissions, permissionFields, currentPermissions);
+  }
+
+  if (permissionsReadable && hasSelectedActions) {
+    if (desiredAllowedActions !== 'selected') {
+      warn(`Skipped selected Actions for ${repository}: set permissions.allowed_actions to "selected" first`);
     } else {
       await syncEndpoint(
         'selected actions',
@@ -3966,9 +3994,25 @@ async function syncActionsSettings(octokit, repository, settings, dryRun) {
   }
 
   if (settings.policies?.length > 0) {
-    subResults.push(...(await syncRepositoryActionsPolicies(octokit, repository, settings.policies, dryRun)));
+    const policyResults = await syncRepositoryActionsPolicies(octokit, repository, settings.policies, dryRun);
+    subResults.push(...policyResults);
+    if (policyResults.some(subResult => subResult.status === SubResultStatus.WARNING)) controlFailed = true;
   }
-  return subResults;
+
+  if (deferPermissions) {
+    if (controlFailed) {
+      const error = `Did not enable Actions for ${repository} because other configured Actions settings or policies could not be applied`;
+      core.warning(`  ❌ ${error}`);
+      return { subResults, error };
+    }
+    await syncEndpoint('permissions', permissionsRoute, settings.permissions, permissionFields, currentPermissions);
+  } else if (enabledBeforeControls && controlFailed) {
+    const error = `Actions ${dryRun ? 'would be' : 'was'} enabled for ${repository}, but other configured Actions settings or policies could not be applied`;
+    core.warning(`  ❌ ${error}`);
+    return { subResults, error };
+  }
+
+  return { subResults };
 }
 
 /**
@@ -6546,6 +6590,35 @@ export async function run() {
         )
       };
 
+      // Validate the Actions settings file before any writes so an invalid file
+      // cannot apply legacy values it was meant to override.
+      let repoActionsSettings = null;
+      if (repoActionsSettingsFile) {
+        try {
+          if (typeof repoActionsSettingsFile !== 'string') {
+            throw new Error('Expected a file path string');
+          }
+          repoActionsSettings = readActionsSettingsFile(repoActionsSettingsFile);
+        } catch (error) {
+          const message = `Invalid Actions settings file for ${repo}: ${error.message}`;
+          failureCount++;
+          core.warning(`❌ Failed to update ${repo}: ${message}`);
+          results.push({ repository: repo, success: false, error: message, dryRun });
+          continue;
+        }
+        if (repoActionsSettings.permissions && repoActionsShaPinningRequired != null) {
+          if (!Object.hasOwn(repoActionsSettings.permissions, 'sha_pinning_required')) {
+            repoActionsSettings.permissions.sha_pinning_required = repoActionsShaPinningRequired;
+          }
+          repoActionsShaPinningRequired = null;
+        }
+        if (repoActionsSettings.workflow_permissions) {
+          for (const [key, value] of Object.entries(repoActionsSettings.workflow_permissions)) {
+            repoWorkflowPermissions[key] = value;
+          }
+        }
+      }
+
       const result = await updateRepositorySettings(
         octokit,
         repo,
@@ -6562,32 +6635,6 @@ export async function run() {
         successCount++;
         core.info(`⏭️ Skipping archived repository ${repo}`);
         continue;
-      }
-
-      let repoActionsSettings = null;
-      if (repoActionsSettingsFile) {
-        try {
-          if (typeof repoActionsSettingsFile !== 'string') {
-            throw new Error('Expected a file path string');
-          }
-          repoActionsSettings = readActionsSettingsFile(repoActionsSettingsFile);
-          if (repoActionsSettings.permissions && repoActionsShaPinningRequired != null) {
-            if (!Object.hasOwn(repoActionsSettings.permissions, 'sha_pinning_required')) {
-              repoActionsSettings.permissions.sha_pinning_required = repoActionsShaPinningRequired;
-            }
-            repoActionsShaPinningRequired = null;
-          }
-          if (repoActionsSettings.workflow_permissions) {
-            for (const [key, value] of Object.entries(repoActionsSettings.workflow_permissions)) {
-              repoWorkflowPermissions[key] = value;
-            }
-          }
-        } catch (error) {
-          const message = `Invalid Actions settings file for ${repo}: ${error.message}`;
-          core.warning(`  ⚠️  ${message}`);
-          result.hasWarnings = true;
-          result.subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
-        }
       }
 
       // TODO(v3): Remove legacy sync warning properties (e.g., dependabotSyncWarning, gitignoreSyncWarning)
@@ -6729,7 +6776,12 @@ export async function run() {
         core.info('  Checking repository Actions settings...');
         const apiActionsSettings = { ...repoActionsSettings };
         delete apiActionsSettings.workflow_permissions;
-        result.subResults.push(...(await syncActionsSettings(octokit, repo, apiActionsSettings, dryRun)));
+        const actionsSettingsResult = await syncActionsSettings(octokit, repo, apiActionsSettings, dryRun);
+        result.subResults.push(...actionsSettingsResult.subResults);
+        if (actionsSettingsResult.error) {
+          result.success = false;
+          result.error = actionsSettingsResult.error;
+        }
       }
 
       // Sync pull request template if specified
