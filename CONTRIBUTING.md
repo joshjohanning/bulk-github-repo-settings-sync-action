@@ -4,7 +4,7 @@
 
 1. Clone this repository
 2. Install dependencies: `npm install`
-3. Make your changes to `src/index.js`
+3. Make your changes in `src/`. `src/index.js` is the action entry point; environment configuration and sync logic live in `src/environments.js`, with focused tests in `__tests__/environments.test.js`.
 4. Run tests: `npm test`
 5. Build the action: `npm run package`
 
