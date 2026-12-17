@@ -754,6 +754,88 @@ describe('Bulk GitHub Repository Settings Action', () => {
       expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '1');
     });
 
+    test('does not enable Actions when the selected-actions allowlist is skipped', async () => {
+      setMockFileContent(
+        JSON.stringify({ permissions: { enabled: true }, selected_actions: { github_owned_allowed: true } }),
+        settingsPath
+      );
+      mockOctokit.request.mockResolvedValueOnce({ data: { enabled: false, allowed_actions: 'all' } });
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([['GET /repos/{owner}/{repo}/actions/permissions', target]]);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining('Did not enable Actions for owner/repo1'));
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '1');
+    });
+
+    test('applies workflow permissions first and does not enable Actions when they fail', async () => {
+      setMockFileContent(
+        JSON.stringify({
+          permissions: { enabled: true },
+          workflow_permissions: { default_workflow_permissions: 'read' }
+        }),
+        settingsPath
+      );
+      mockOctokit.request.mockImplementation(async request => {
+        if (request === 'GET /repos/{owner}/{repo}/actions/permissions/workflow') {
+          return { data: { default_workflow_permissions: 'write' } };
+        }
+        if (request === 'PUT /repos/{owner}/{repo}/actions/permissions/workflow') {
+          throw Object.assign(new Error('Forbidden'), { status: 403 });
+        }
+        if (request === 'GET /repos/{owner}/{repo}/actions/permissions') return { data: { enabled: false } };
+        return {};
+      });
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([
+        ['GET /repos/{owner}/{repo}/actions/permissions/workflow', target],
+        ['PUT /repos/{owner}/{repo}/actions/permissions/workflow', { ...target, default_workflow_permissions: 'read' }],
+        ['GET /repos/{owner}/{repo}/actions/permissions', target]
+      ]);
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining('Did not enable Actions for owner/repo1'));
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '1');
+    });
+
+    test('previews the allowlist without reading it when a dry run switches to selected actions', async () => {
+      mockCore.getInput.mockImplementation(name => {
+        const inputs = {
+          'github-token': 'test-token',
+          repositories: 'owner/repo1',
+          'actions-settings-file': settingsPath,
+          'dry-run': 'true'
+        };
+        return inputs[name] || '';
+      });
+      setMockFileContent(
+        JSON.stringify({
+          permissions: { enabled: true, allowed_actions: 'selected' },
+          selected_actions: { github_owned_allowed: true, patterns_allowed: ['actions/*'] }
+        }),
+        settingsPath
+      );
+      mockOctokit.request.mockResolvedValueOnce({ data: { enabled: true, allowed_actions: 'all' } });
+
+      await run();
+
+      expect(mockOctokit.request.mock.calls).toEqual([['GET /repos/{owner}/{repo}/actions/permissions', target]]);
+      expect(mockCore.setOutput).toHaveBeenCalledWith('failed-repositories', '0');
+      const [, output] = mockCore.setOutput.mock.calls.find(([name]) => name === 'results');
+      expect(JSON.parse(output)[0].subResults).toEqual([
+        {
+          kind: 'actions-settings-sync',
+          status: 'changed',
+          message: 'Would update Actions permissions (allowed_actions)'
+        },
+        {
+          kind: 'actions-settings-sync',
+          status: 'changed',
+          message: 'Would update Actions selected actions (github_owned_allowed, patterns_allowed)'
+        }
+      ]);
+    });
+
     test('accepts the enterprise access level for workflows outside the repository', async () => {
       setMockFileContent(JSON.stringify({ access: { access_level: 'enterprise' } }), settingsPath);
       mockOctokit.request.mockResolvedValueOnce({ data: { access_level: 'none' } }).mockResolvedValue({});
@@ -855,6 +937,10 @@ describe('Bulk GitHub Repository Settings Action', () => {
 
       expect(mockOctokit.request.mock.calls.filter(([request]) => request.startsWith('PUT '))).toEqual([
         [
+          'PUT /repos/{owner}/{repo}/actions/permissions/workflow',
+          { ...target, default_workflow_permissions: 'write', can_approve_pull_request_reviews: true }
+        ],
+        [
           'PUT /repos/{owner}/{repo}/actions/permissions',
           { ...target, enabled: false, allowed_actions: 'selected', sha_pinning_required: true }
         ],
@@ -871,10 +957,6 @@ describe('Bulk GitHub Repository Settings Action', () => {
         [
           'PUT /repos/{owner}/{repo}/actions/permissions/fork-pr-workflows-private-repos',
           { ...target, ...desired.fork_pr_workflows_private_repos }
-        ],
-        [
-          'PUT /repos/{owner}/{repo}/actions/permissions/workflow',
-          { ...target, default_workflow_permissions: 'write', can_approve_pull_request_reviews: true }
         ]
       ]);
     });

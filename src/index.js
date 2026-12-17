@@ -3900,13 +3900,15 @@ async function syncActionsSetting(octokit, repository, section, route, desired, 
  * @param {string} repository - Repository in "owner/repo" format
  * @param {Object} settings - Validated Actions settings (without workflow_permissions)
  * @param {boolean} dryRun - Preview changes without writing
+ * @param {boolean} [preconditionFailed=false] - Whether a related control synced beforehand (such as workflow
+ *   permissions) failed, which also blocks enabling Actions
  * @returns {Promise<{ subResults: Object[], error?: string }>} Sub-results, plus an error when the sync left
  *   the repository without its requested restrictions
  */
-async function syncActionsSettings(octokit, repository, settings, dryRun) {
+async function syncActionsSettings(octokit, repository, settings, dryRun, preconditionFailed = false) {
   const [owner, repo] = repository.split('/');
   const subResults = [];
-  let controlFailed = false;
+  let controlFailed = preconditionFailed;
   const warn = message => {
     core.warning(`  ⚠️  ${message}`);
     subResults.push(createSubResult('actions-settings-sync', SubResultStatus.WARNING, message));
@@ -3945,6 +3947,12 @@ async function syncActionsSettings(octokit, repository, settings, dryRun) {
     hasSelectedActions && desiredAllowedActions === 'selected' && currentPermissions?.allowed_actions !== 'selected';
   const deferPermissions = permissionsReadable && hasPermissions && enabling && !switchingToSelected;
   const enabledBeforeControls = permissionsReadable && hasPermissions && enabling && switchingToSelected;
+  const blockedEnableError = `Did not enable Actions for ${repository} because other configured Actions settings or policies could not be applied`;
+
+  if (enabledBeforeControls && controlFailed) {
+    core.warning(`  ❌ ${blockedEnableError}`);
+    return { subResults, error: blockedEnableError };
+  }
 
   if (permissionsReadable && hasPermissions && !deferPermissions) {
     await syncEndpoint('permissions', permissionsRoute, settings.permissions, permissionFields, currentPermissions);
@@ -3952,7 +3960,13 @@ async function syncActionsSettings(octokit, repository, settings, dryRun) {
 
   if (permissionsReadable && hasSelectedActions) {
     if (desiredAllowedActions !== 'selected') {
+      controlFailed = true;
       warn(`Skipped selected Actions for ${repository}: set permissions.allowed_actions to "selected" first`);
+    } else if (dryRun && switchingToSelected) {
+      // The allowlist endpoint is only readable once allowed_actions is "selected", which a dry run never writes.
+      const message = `Would update Actions selected actions (${Object.keys(settings.selected_actions).join(', ')})`;
+      core.info(`  ${message}`);
+      subResults.push(createSubResult('actions-settings-sync', SubResultStatus.CHANGED, message));
     } else {
       await syncEndpoint(
         'selected actions',
@@ -4001,9 +4015,8 @@ async function syncActionsSettings(octokit, repository, settings, dryRun) {
 
   if (deferPermissions) {
     if (controlFailed) {
-      const error = `Did not enable Actions for ${repository} because other configured Actions settings or policies could not be applied`;
-      core.warning(`  ❌ ${error}`);
-      return { subResults, error };
+      core.warning(`  ❌ ${blockedEnableError}`);
+      return { subResults, error: blockedEnableError };
     }
     await syncEndpoint('permissions', permissionsRoute, settings.permissions, permissionFields, currentPermissions);
   } else if (enabledBeforeControls && controlFailed) {
@@ -6772,11 +6785,52 @@ export async function run() {
         }
       }
 
+      // Sync workflow permissions if specified
+      let workflowPermissionsSynced = false;
+      const syncRepoWorkflowPermissions = async () => {
+        workflowPermissionsSynced = true;
+        core.info(`  🔑 Checking workflow permissions...`);
+        const workflowPermissionsResult = await syncWorkflowPermissions(octokit, repo, repoWorkflowPermissions, dryRun);
+
+        // Add workflow permissions result to the main result
+        result.workflowPermissionsSync = workflowPermissionsResult;
+
+        if (workflowPermissionsResult.success) {
+          core.info(`  🔑 ${workflowPermissionsResult.message}`);
+          if (workflowPermissionsResult.workflowPermissions !== 'unchanged') {
+            result.subResults.push(
+              createSubResult('workflow-permissions-sync', SubResultStatus.CHANGED, workflowPermissionsResult.message)
+            );
+          }
+        } else {
+          result.hasWarnings = true;
+          result.workflowPermissionsSyncWarning = workflowPermissionsResult.error;
+          core.warning(`  ⚠️  ${workflowPermissionsResult.error}`);
+          result.subResults.push(
+            createSubResult(
+              'workflow-permissions-sync',
+              SubResultStatus.WARNING,
+              'Workflow permissions sync produced a warning'
+            )
+          );
+        }
+        return workflowPermissionsResult.success;
+      };
+      const hasWorkflowPermissions = Object.values(repoWorkflowPermissions).some(value => value != null);
+
       if (repoActionsSettings) {
+        // Apply workflow token permissions first so a failure can block enabling Actions.
+        const workflowPermissionsFailed = hasWorkflowPermissions && !(await syncRepoWorkflowPermissions());
         core.info('  Checking repository Actions settings...');
         const apiActionsSettings = { ...repoActionsSettings };
         delete apiActionsSettings.workflow_permissions;
-        const actionsSettingsResult = await syncActionsSettings(octokit, repo, apiActionsSettings, dryRun);
+        const actionsSettingsResult = await syncActionsSettings(
+          octokit,
+          repo,
+          apiActionsSettings,
+          dryRun,
+          workflowPermissionsFailed
+        );
         result.subResults.push(...actionsSettingsResult.subResults);
         if (actionsSettingsResult.error) {
           result.success = false;
@@ -6974,33 +7028,8 @@ export async function run() {
         }
       }
 
-      // Sync workflow permissions if specified
-      if (Object.values(repoWorkflowPermissions).some(value => value != null)) {
-        core.info(`  🔑 Checking workflow permissions...`);
-        const workflowPermissionsResult = await syncWorkflowPermissions(octokit, repo, repoWorkflowPermissions, dryRun);
-
-        // Add workflow permissions result to the main result
-        result.workflowPermissionsSync = workflowPermissionsResult;
-
-        if (workflowPermissionsResult.success) {
-          core.info(`  🔑 ${workflowPermissionsResult.message}`);
-          if (workflowPermissionsResult.workflowPermissions !== 'unchanged') {
-            result.subResults.push(
-              createSubResult('workflow-permissions-sync', SubResultStatus.CHANGED, workflowPermissionsResult.message)
-            );
-          }
-        } else {
-          result.hasWarnings = true;
-          result.workflowPermissionsSyncWarning = workflowPermissionsResult.error;
-          core.warning(`  ⚠️  ${workflowPermissionsResult.error}`);
-          result.subResults.push(
-            createSubResult(
-              'workflow-permissions-sync',
-              SubResultStatus.WARNING,
-              'Workflow permissions sync produced a warning'
-            )
-          );
-        }
+      if (hasWorkflowPermissions && !workflowPermissionsSynced) {
+        await syncRepoWorkflowPermissions();
       }
 
       // Sync SHA pinning for actions if specified
