@@ -8628,6 +8628,40 @@ rules:
   // ─── syncRepositoryRulesets (multi-file) ──────────────────────────────
 
   describe('syncRepositoryRulesets', () => {
+    test.each([
+      [true, 'Would create'],
+      [false, 'Create']
+    ])('logs ruleset creation with correct capitalization (dryRun=%s)', async (dryRun, create) => {
+      setMockFileContent(JSON.stringify({ name: 'new', enforcement: 'active' }));
+      mockOctokit.paginate.mockResolvedValue([]);
+      mockOctokit.rest.repos.createRepoRuleset.mockResolvedValue({ data: { id: 3 } });
+
+      await syncRepositoryRulesets(mockOctokit, 'owner/repo', ['new.json'], false, dryRun);
+
+      expect(mockCore.info).toHaveBeenCalledWith(`  🆕 ${create} ruleset: new`);
+    });
+
+    test.each([
+      [true, 'Would update', 'Would delete'],
+      [false, 'Update', 'Delete']
+    ])('logs ruleset updates and deletions with correct capitalization (dryRun=%s)', async (dryRun, update, remove) => {
+      setMockFileContent(JSON.stringify({ name: 'existing', enforcement: 'active' }));
+      mockOctokit.paginate.mockResolvedValue([
+        { id: 1, name: 'existing' },
+        { id: 2, name: 'unmanaged' }
+      ]);
+      mockOctokit.rest.repos.getRepoRuleset.mockResolvedValue({
+        data: { id: 1, name: 'existing', enforcement: 'disabled' }
+      });
+      mockOctokit.rest.repos.updateRepoRuleset.mockResolvedValue({});
+      mockOctokit.rest.repos.deleteRepoRuleset.mockResolvedValue({});
+
+      await syncRepositoryRulesets(mockOctokit, 'owner/repo', ['existing.json'], true, dryRun);
+
+      expect(mockCore.info).toHaveBeenCalledWith(`  📋 ${update} ruleset: existing (ID: 1)`);
+      expect(mockCore.info).toHaveBeenCalledWith(`  🗑️ ${remove} ruleset: unmanaged (ID: 2)`);
+    });
+
     test('should create multiple rulesets when none exist', async () => {
       const branchRuleset = {
         name: 'branch-protection',

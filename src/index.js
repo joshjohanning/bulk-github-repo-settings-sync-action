@@ -3731,7 +3731,7 @@ export async function syncRepositoryRulesets(octokit, repo, rulesetFilePaths, de
       if (configsMatch) {
         core.info(`  📋 Ruleset "${rulesetName}" is already up to date`);
       } else {
-        core.info(`  📋 ${wouldPrefix}Update ruleset: ${rulesetName} (ID: ${existingRuleset.id})`);
+        core.info(`  📋 ${dryRun ? 'Would update' : 'Update'} ruleset: ${rulesetName} (ID: ${existingRuleset.id})`);
         subResults.push(
           createSubResult(
             'ruleset-update',
@@ -3764,7 +3764,7 @@ export async function syncRepositoryRulesets(octokit, repo, rulesetFilePaths, de
         }
       }
     } else {
-      core.info(`  🆕 ${wouldPrefix}Create ruleset: ${rulesetName}`);
+      core.info(`  🆕 ${dryRun ? 'Would create' : 'Create'} ruleset: ${rulesetName}`);
       const createSub = createSubResult(
         'ruleset-create',
         SubResultStatus.CHANGED,
@@ -3800,7 +3800,7 @@ export async function syncRepositoryRulesets(octokit, repo, rulesetFilePaths, de
   if (deleteUnmanaged) {
     for (const existing of existingRulesets) {
       if (!managedNames.has(existing.name)) {
-        core.info(`  🗑️ ${wouldPrefix}Delete ruleset: ${existing.name} (ID: ${existing.id})`);
+        core.info(`  🗑️ ${dryRun ? 'Would delete' : 'Delete'} ruleset: ${existing.name} (ID: ${existing.id})`);
         const deleteSub = createSubResult(
           'ruleset-delete',
           SubResultStatus.CHANGED,
